@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer arc ring -->
+    <path
+        android:pathData="M54,24 A30,30 0 1,1 53.99,24"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="3.2"
+        android:fillColor="#00000000" />
+    <!-- Segmented tech ring -->
+    <path
+        android:pathData="M54,32 A22,22 0 0,1 74,45"
+        android:strokeColor="#00B8D4"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M74,63 A22,22 0 0,1 54,76"
+        android:strokeColor="#00B8D4"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M43,73 A22,22 0 0,1 32,54"
+        android:strokeColor="#00B8D4"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M34,44 A22,22 0 0,1 46,33"
+        android:strokeColor="#FFB300"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Arc reactor triangle motif -->
+    <path
+        android:pathData="M54,40 L67,63 L41,63 Z"
+        android:strokeColor="#80F3FF"
+        android:strokeWidth="2.6"
+        android:strokeLineJoin="round"
+        android:fillColor="#00E5FF"
+        android:fillAlpha="0.22" />
+    <!-- Glowing center core -->
+    <path
+        android:pathData="M54,54m-7,0a7,7 0,1 1,14 0a7,7 0,1 1,-14 0"
+        android:fillColor="#E0FFFF" />
+    <path
+        android:pathData="M54,54m-11,0a11,11 0,1 1,22 0a11,11 0,1 1,-22 0"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="1.5"
+        android:fillColor="#00000000" />
+</vector>

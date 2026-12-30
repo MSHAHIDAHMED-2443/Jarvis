@@ -1,0 +1,6 @@
+-keepattributes *Annotation*
+-keepclassmembers class kotlinx.serialization.json.** { *; }
+-dontwarn kotlinx.serialization.**
+-keep class ai.picovoice.** { *; }
+-keep class org.vosk.** { *; }
+-keep class com.sun.jna.** { *; }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jarvis</string>
+    <string name="accessibility_service_label">Jarvis Phone Control</string>
+    <string name="accessibility_service_description">Jarvis ko screen par text parhne, WhatsApp message type karne, YouTube video chalane, tap aur scroll karne ke liye ye service chahiye. Sirf aap ke voice commands par kaam karega.</string>
+    <string name="widget_name">Jarvis Mic</string>
+    <string name="widget_description">Ek tap mein Jarvis ko bulayein aur command dein.</string>
+    <string name="notification_channel_name">Jarvis Assistant</string>
+    <string name="notification_channel_desc">Jarvis ka always-on floating button aur Hey Shahid wake word service.</string>
+</resources>
