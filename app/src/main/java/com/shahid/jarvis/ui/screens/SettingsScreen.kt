@@ -15,18 +15,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -41,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +56,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shahid.jarvis.ai.GeminiClient
 import com.shahid.jarvis.data.AppSettings
 import com.shahid.jarvis.data.SpeechLanguageOption
 import com.shahid.jarvis.data.WakeWordEngineType
@@ -60,9 +66,11 @@ import com.shahid.jarvis.ui.theme.JarvisBg
 import com.shahid.jarvis.ui.theme.JarvisBorder
 import com.shahid.jarvis.ui.theme.JarvisCyan
 import com.shahid.jarvis.ui.theme.JarvisMint
+import com.shahid.jarvis.ui.theme.JarvisRed
 import com.shahid.jarvis.ui.theme.JarvisSurface
 import com.shahid.jarvis.ui.theme.JarvisText
 import com.shahid.jarvis.ui.theme.JarvisTextMuted
+import kotlinx.coroutines.launch
 import java.io.File
 
 @Composable
@@ -72,8 +80,10 @@ fun SettingsScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val geminiClient = remember { GeminiClient() }
 
-    var apiKey by remember(settings.claudeApiKey) { mutableStateOf(settings.claudeApiKey) }
+    var apiKey by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
     var showApiKey by remember { mutableStateOf(false) }
     var modelName by remember(settings.modelName) { mutableStateOf(settings.modelName) }
     var speechLang by remember(settings.speechLanguageTag) { mutableStateOf(settings.speechLanguageTag) }
@@ -83,10 +93,11 @@ fun SettingsScreen(
     var picovoiceKey by remember(settings.picovoiceAccessKey) { mutableStateOf(settings.picovoiceAccessKey) }
     var picovoicePpnPath by remember(settings.picovoiceKeywordPath) { mutableStateOf(settings.picovoiceKeywordPath) }
     var voskPath by remember(settings.voskModelPath) { mutableStateOf(settings.voskModelPath) }
-    var googleKey by remember(settings.googleSearchApiKey) { mutableStateOf(settings.googleSearchApiKey) }
-    var googleCx by remember(settings.googleSearchCx) { mutableStateOf(settings.googleSearchCx) }
 
-    // Copies picked .ppn keyword file into app internal storage so Porcupine can always read it
+    var testingKey by remember { mutableStateOf(false) }
+    var testResultOk by remember { mutableStateOf<Boolean?>(null) }
+    var testResultMessage by remember { mutableStateOf("") }
+
     val ppnPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
             try {
@@ -132,18 +143,22 @@ fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Claude API Section
-        SettingsSection(title = "Claude API (EncryptedStorage)") {
+        // Google Gemini API Section
+        SettingsSection(title = "Google Gemini API (EncryptedStorage)") {
             Text(
-                text = "console.anthropic.com se apni API key yahan paste karein. Ye EncryptedSharedPreferences mein safe rehti hai.",
+                text = "aistudio.google.com se apni Google AI Studio API Key yahan paste karein. Ye EncryptedSharedPreferences mein safe rehti hai.",
                 color = JarvisTextMuted,
                 fontSize = 12.sp
             )
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = apiKey,
-                onValueChange = { apiKey = it },
-                label = { Text("Claude API Key (sk-ant-...)") },
+                onValueChange = {
+                    apiKey = it
+                    testResultOk = null
+                    testResultMessage = ""
+                },
+                label = { Text("Google AI Studio API Key") },
                 singleLine = true,
                 visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
@@ -159,8 +174,88 @@ fun SettingsScreen(
                 colors = fieldColors
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
-            Text("Model Chunein:", color = JarvisText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Test Key button showing success or exact API error
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        testingKey = true
+                        testResultOk = null
+                        testResultMessage = ""
+                        scope.launch {
+                            val res = geminiClient.testApiKey(apiKey, modelName)
+                            testingKey = false
+                            res.fold(
+                                onSuccess = { okMsg ->
+                                    testResultOk = true
+                                    testResultMessage = okMsg
+                                },
+                                onFailure = { err ->
+                                    testResultOk = false
+                                    testResultMessage = err.message ?: "Unknown error"
+                                }
+                            )
+                        }
+                    },
+                    enabled = !testingKey,
+                    border = BorderStroke(1.dp, JarvisCyan),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = JarvisCyan)
+                ) {
+                    if (testingKey) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = JarvisCyan
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Check ho raha hai...")
+                    } else {
+                        Text("Test Key", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            if (testResultOk != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (testResultOk == true) JarvisMint.copy(alpha = 0.12f)
+                        else JarvisRed.copy(alpha = 0.12f)
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        if (testResultOk == true) JarvisMint else JarvisRed
+                    ),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (testResultOk == true) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = if (testResultOk == true) JarvisMint else JarvisRed,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = testResultMessage,
+                            color = if (testResultOk == true) JarvisMint else JarvisRed,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            Text("Gemini Model (Default: gemini-3.5-flash-lite):", color = JarvisText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             AppSettings.PRESET_MODELS.forEach { preset ->
                 Row(
                     modifier = Modifier
@@ -180,10 +275,16 @@ fun SettingsScreen(
             OutlinedTextField(
                 value = modelName,
                 onValueChange = { modelName = it },
-                label = { Text("Ya custom model naam likhein") },
+                label = { Text("Custom Gemini model naam likhein") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 colors = fieldColors
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Thinking level: MINIMAL • Streaming SSE • Structured JSON • Live Google Search grounding sirf zaroorat par.",
+                color = JarvisTextMuted,
+                fontSize = 11.sp
             )
         }
 
@@ -265,7 +366,13 @@ fun SettingsScreen(
         Spacer(modifier = Modifier.height(14.dp))
 
         // Wake Word Section
-        SettingsSection(title = "Wake Word ('Hey Shahid' — On-Device)") {
+        SettingsSection(title = "Wake Word ('Hey Shahid' — Offline, Zero Extra Key)") {
+            Text(
+                text = "Vosk Offline ko koi API key ya AccessKey nahi chahiye — poori tarah phone ke andar chalta hai.",
+                color = JarvisMint,
+                fontSize = 11.sp
+            )
+            Spacer(modifier = Modifier.height(6.dp))
             WakeWordEngineType.entries.forEach { engine ->
                 Row(
                     modifier = Modifier
@@ -283,12 +390,30 @@ fun SettingsScreen(
                 }
             }
 
-            if (wakeEngine == WakeWordEngineType.PORCUPINE) {
+            if (wakeEngine == WakeWordEngineType.VOSK || wakeEngine == WakeWordEngineType.PORCUPINE) {
                 Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = voskPath,
+                    onValueChange = { voskPath = it },
+                    label = { Text("Vosk model folder path (koi key nahi chahiye)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = fieldColors
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Tip: vosk-model-small-en-in-0.4 unzip karke app files/vosk-model folder mein rakhein (default path automatic mil jaata hai).",
+                    color = JarvisTextMuted,
+                    fontSize = 11.sp
+                )
+            }
+
+            if (wakeEngine == WakeWordEngineType.PORCUPINE) {
+                Spacer(modifier = Modifier.height(10.dp))
                 OutlinedTextField(
                     value = picovoiceKey,
                     onValueChange = { picovoiceKey = it },
-                    label = { Text("Picovoice AccessKey (free tier)") },
+                    label = { Text("Picovoice AccessKey (optional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     colors = fieldColors
@@ -309,53 +434,6 @@ fun SettingsScreen(
                     Text("Saved: $picovoicePpnPath", color = JarvisMint, fontSize = 11.sp)
                 }
             }
-
-            if (wakeEngine == WakeWordEngineType.VOSK || wakeEngine == WakeWordEngineType.PORCUPINE) {
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = voskPath,
-                    onValueChange = { voskPath = it },
-                    label = { Text("Vosk model folder path (fallback)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = fieldColors
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Tip: vosk-model-small-en-in-0.4 unzip karke app files/vosk-model folder mein rakhein ya path upar dein. (Agar Porcupine key/.ppn nahi hai to Vosk automatic fallback hoga.)",
-                    color = JarvisTextMuted,
-                    fontSize = 11.sp
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        // Optional Google Custom Search Section
-        SettingsSection(title = "Google Custom Search (Optional)") {
-            Text(
-                text = "Agar khaali chhodenge to Jarvis Claude ka built-in web search tool use karega.",
-                color = JarvisTextMuted,
-                fontSize = 12.sp
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedTextField(
-                value = googleKey,
-                onValueChange = { googleKey = it },
-                label = { Text("Google Custom Search API Key") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                colors = fieldColors
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedTextField(
-                value = googleCx,
-                onValueChange = { googleCx = it },
-                label = { Text("Search Engine ID (CX)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                colors = fieldColors
-            )
         }
 
         Spacer(modifier = Modifier.height(18.dp))
@@ -363,7 +441,7 @@ fun SettingsScreen(
         Button(
             onClick = {
                 val updated = settings.copy(
-                    claudeApiKey = apiKey.trim(),
+                    geminiApiKey = apiKey.trim(),
                     modelName = modelName.trim().ifBlank { AppSettings.DEFAULT_MODEL },
                     speechLanguageTag = speechLang,
                     confirmationsEnabled = confirmations,
@@ -371,9 +449,7 @@ fun SettingsScreen(
                     wakeWordEngine = wakeEngine,
                     picovoiceAccessKey = picovoiceKey.trim(),
                     picovoiceKeywordPath = picovoicePpnPath.trim(),
-                    voskModelPath = voskPath.trim(),
-                    googleSearchApiKey = googleKey.trim(),
-                    googleSearchCx = googleCx.trim()
+                    voskModelPath = voskPath.trim()
                 )
                 onSave(updated)
                 JarvisForegroundService.sendAction(context, JarvisForegroundService.ACTION_RELOAD_WAKE_WORD)

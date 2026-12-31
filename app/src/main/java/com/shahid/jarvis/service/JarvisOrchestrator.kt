@@ -3,10 +3,13 @@ package com.shahid.jarvis.service
 import android.content.Context
 import android.util.Log
 import com.shahid.jarvis.actions.ActionExecutor
-import com.shahid.jarvis.ai.ClaudeClient
+import com.shahid.jarvis.actions.LocalCommandRouter
+import com.shahid.jarvis.ai.GeminiClient
+import com.shahid.jarvis.ai.LiveQueryDetector
 import com.shahid.jarvis.data.AssistantState
 import com.shahid.jarvis.data.ConversationHistory
 import com.shahid.jarvis.data.JarvisAction
+import com.shahid.jarvis.data.JarvisResponse
 import com.shahid.jarvis.data.PendingConfirmation
 import com.shahid.jarvis.data.SecureSettingsRepository
 import com.shahid.jarvis.voice.ChimePlayer
@@ -25,8 +28,11 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Coordinates the complete Jarvis turn lifecycle:
- * wake/tap -> chime -> STT -> Claude -> speak -> confirm sensitive actions -> execute in order -> speak confirmation.
+ * Coordinates the fast Jarvis turn lifecycle:
+ * 1. Local command fast-path (open app, call, alarm, timer, flashlight, YouTube) — 0 ms API latency.
+ * 2. Live info queries -> Gemini Google Search grounding stream -> speaks at first sentence.
+ * 3. General commands -> Gemini streaming structured JSON -> speaks at first sentence -> runs actions.
+ * 4. Instant partial transcript updates + 10-second timeouts with Roman Urdu errors.
  */
 class JarvisOrchestrator(
     private val context: Context,
@@ -37,11 +43,11 @@ class JarvisOrchestrator(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val settingsRepo = SecureSettingsRepository.getInstance(context)
-    private val claudeClient = ClaudeClient()
-    private val actionExecutor = ActionExecutor(context, claudeClient)
+    private val geminiClient = GeminiClient()
+    private val actionExecutor = ActionExecutor(context, geminiClient)
     private val speechManager = SpeechRecognizerManager(context)
     private val ttsManager = TextToSpeechManager(context)
-    private val conversationHistory = ConversationHistory(maxMessages = 10)
+    private val conversationHistory = ConversationHistory(maxMessages = 8)
 
     private var activeJob: Job? = null
     private val cancelledFlag = AtomicBoolean(false)
@@ -59,12 +65,18 @@ class JarvisOrchestrator(
             try {
                 if (playChime) ChimePlayer.playWakeChime()
                 JarvisStateHolder.setPendingConfirmation(null)
+                JarvisStateHolder.setTranscript("")
                 JarvisStateHolder.setState(AssistantState.LISTENING, "Boliye Shahid...")
                 onUpdateOverlay()
 
                 val settings = settingsRepo.current
-                val speech = speechManager.listenOnce(settings.speechLanguageTag) { partial ->
+                val speech = speechManager.listenOnce(
+                    preferredLocale = settings.speechLanguageTag,
+                    timeoutMs = SpeechRecognizerManager.DEFAULT_TIMEOUT_MS
+                ) { partial ->
+                    // Show recognized text immediately as user speaks
                     JarvisStateHolder.setTranscript(partial)
+                    JarvisStateHolder.setState(AssistantState.LISTENING, partial)
                     onUpdateOverlay()
                 }
 
@@ -74,17 +86,17 @@ class JarvisOrchestrator(
                     is SpeechResult.Success -> {
                         val userText = speech.text
                         JarvisStateHolder.setTranscript(userText)
+                        onUpdateOverlay()
                         processCommand(userText)
                     }
                     is SpeechResult.Error -> {
+                        JarvisStateHolder.setReply(speech.message)
                         JarvisStateHolder.setState(AssistantState.ERROR, speech.message)
                         onUpdateOverlay()
                         ttsManager.speak(speech.message)
                         delay(1200)
                     }
-                    SpeechResult.Cancelled -> {
-                        // Already cancelled
-                    }
+                    SpeechResult.Cancelled -> {}
                 }
             } finally {
                 cleanupToIdle()
@@ -105,6 +117,7 @@ class JarvisOrchestrator(
             try {
                 JarvisStateHolder.setPendingConfirmation(null)
                 JarvisStateHolder.setTranscript(cleaned)
+                onUpdateOverlay()
                 processCommand(cleaned)
             } finally {
                 cleanupToIdle()
@@ -137,12 +150,47 @@ class JarvisOrchestrator(
     }
 
     private suspend fun processCommand(userText: String) {
+        // 1. Fast local path — handles simple commands without calling Gemini API
+        LocalCommandRouter.tryParse(userText)?.let { localResponse ->
+            handleLocalResponse(userText, localResponse)
+            return
+        }
+
         val settings = settingsRepo.current
-        JarvisStateHolder.setState(AssistantState.THINKING, "Claude se pooch raha hoon...")
+
+        // 2. Live-info fast path — use Gemini Google Search grounding directly & stream speech
+        if (LiveQueryDetector.needsLiveSearch(userText)) {
+            handleLiveSearchTurn(settings, userText)
+            return
+        }
+
+        // 3. General structured JSON streaming turn via Gemini API
+        JarvisStateHolder.setState(AssistantState.THINKING, "Gemini se jawab la raha hoon...")
         onUpdateOverlay()
 
         val priorHistory = conversationHistory.snapshot()
-        val apiResult = claudeClient.askJarvis(settings, userText, priorHistory)
+        val spokenSoFar = StringBuilder()
+        var startedSpeaking = false
+
+        val apiResult = geminiClient.streamJarvis(
+            settings = settings,
+            userCommand = userText,
+            history = priorHistory,
+            onSentenceReady = { sentence ->
+                if (!cancelledFlag.get()) {
+                    if (spokenSoFar.isNotEmpty()) spokenSoFar.append(' ')
+                    spokenSoFar.append(sentence)
+                    if (!startedSpeaking) {
+                        startedSpeaking = true
+                        JarvisStateHolder.setState(AssistantState.SPEAKING, spokenSoFar.toString())
+                    } else {
+                        JarvisStateHolder.setReply(spokenSoFar.toString())
+                    }
+                    onUpdateOverlay()
+                    ttsManager.enqueueSentence(sentence)
+                }
+            }
+        )
         if (cancelledFlag.get()) return
 
         apiResult.fold(
@@ -152,13 +200,15 @@ class JarvisOrchestrator(
                 JarvisStateHolder.setHistory(conversationHistory.snapshot())
                 JarvisStateHolder.setReply(response.reply)
 
-                // Speak Jarvis's Roman Urdu reply
-                JarvisStateHolder.setState(AssistantState.SPEAKING, response.reply)
-                onUpdateOverlay()
-                ttsManager.speak(response.reply)
+                if (!startedSpeaking && response.reply.isNotBlank()) {
+                    JarvisStateHolder.setState(AssistantState.SPEAKING, response.reply)
+                    onUpdateOverlay()
+                    ttsManager.speak(response.reply)
+                } else {
+                    ttsManager.awaitAllQueued()
+                }
                 if (cancelledFlag.get()) return
 
-                // Execute actions in order
                 if (response.actions.isNotEmpty()) {
                     executeActionSequence(response.actions)
                 } else {
@@ -166,13 +216,80 @@ class JarvisOrchestrator(
                 }
             },
             onFailure = { error ->
-                val msg = error.message ?: "Claude API se rabta nahi ho saka."
-                Log.e(TAG, "Claude failure: $msg", error)
+                val msg = error.message ?: "Gemini API se rabta nahi ho saka."
+                Log.e(TAG, "Gemini failure: $msg", error)
+                ttsManager.stop()
                 JarvisStateHolder.setReply(msg)
                 JarvisStateHolder.setState(AssistantState.ERROR, msg)
                 onUpdateOverlay()
                 ttsManager.speak(msg)
-                delay(1600)
+                delay(1500)
+            }
+        )
+    }
+
+    private suspend fun handleLocalResponse(userText: String, response: JarvisResponse) {
+        conversationHistory.addUser(userText)
+        conversationHistory.addAssistant(response.reply)
+        JarvisStateHolder.setHistory(conversationHistory.snapshot())
+        JarvisStateHolder.setReply(response.reply)
+        JarvisStateHolder.setState(AssistantState.SPEAKING, response.reply)
+        onUpdateOverlay()
+        ttsManager.speak(response.reply)
+        if (cancelledFlag.get()) return
+
+        if (response.actions.isNotEmpty()) {
+            executeActionSequence(response.actions)
+        } else {
+            ChimePlayer.playDoneChime()
+        }
+    }
+
+    private suspend fun handleLiveSearchTurn(
+        settings: com.shahid.jarvis.data.AppSettings,
+        userText: String
+    ) {
+        JarvisStateHolder.setState(AssistantState.THINKING, "Google Search grounding...")
+        onUpdateOverlay()
+
+        val spokenSoFar = StringBuilder()
+        var startedSpeaking = false
+        val result = geminiClient.streamLiveSearchAnswer(settings, userText) { sentence ->
+            if (!cancelledFlag.get()) {
+                if (spokenSoFar.isNotEmpty()) spokenSoFar.append(' ')
+                spokenSoFar.append(sentence)
+                startedSpeaking = true
+                JarvisStateHolder.setReply(spokenSoFar.toString())
+                JarvisStateHolder.setState(AssistantState.SPEAKING, spokenSoFar.toString())
+                onUpdateOverlay()
+                ttsManager.enqueueSentence(sentence)
+            }
+        }
+        if (cancelledFlag.get()) return
+
+        result.fold(
+            onSuccess = { fullReply ->
+                conversationHistory.addUser(userText)
+                conversationHistory.addAssistant(fullReply)
+                JarvisStateHolder.setHistory(conversationHistory.snapshot())
+                JarvisStateHolder.setReply(fullReply)
+                if (!startedSpeaking) {
+                    JarvisStateHolder.setState(AssistantState.SPEAKING, fullReply)
+                    onUpdateOverlay()
+                    ttsManager.speak(fullReply)
+                } else {
+                    ttsManager.awaitAllQueued()
+                }
+                ChimePlayer.playDoneChime()
+            },
+            onFailure = { error ->
+                val msg = error.message ?: "Live search fail ho gayi."
+                ttsManager.stop()
+                JarvisStateHolder.setReply(msg)
+                JarvisStateHolder.setState(AssistantState.ERROR, msg)
+                onUpdateOverlay()
+                ttsManager.speak(msg)
+                delay(1400)
             }
         )
     }
@@ -206,11 +323,23 @@ class JarvisOrchestrator(
             val result = actionExecutor.execute(
                 action = action,
                 settings = settings,
-                isCancelled = { cancelledFlag.get() }
+                isCancelled = { cancelledFlag.get() },
+                onStreamSentence = { sentence ->
+                    if (!cancelledFlag.get()) {
+                        JarvisStateHolder.setState(AssistantState.SPEAKING, sentence)
+                        onUpdateOverlay()
+                        ttsManager.enqueueSentence(sentence)
+                    }
+                }
             )
             if (cancelledFlag.get()) return
 
-            if (result.spokenOverride != null) {
+            if (result.alreadySpoken) {
+                ttsManager.awaitAllQueued()
+                JarvisStateHolder.setReply(result.messageRomanUrdu)
+                conversationHistory.addAssistant(result.messageRomanUrdu)
+                JarvisStateHolder.setHistory(conversationHistory.snapshot())
+            } else if (result.spokenOverride != null) {
                 JarvisStateHolder.setReply(result.spokenOverride)
                 JarvisStateHolder.setState(AssistantState.SPEAKING, result.spokenOverride)
                 onUpdateOverlay()
@@ -250,16 +379,20 @@ class JarvisOrchestrator(
             return deferred.isCompleted && deferred.await()
         }
 
-        // Listen for spoken "haan" / "yes" / "nahi" / "no" in parallel with overlay Confirm/Cancel buttons
         val voiceListenerJob = scope.launch {
-            val speech = speechManager.listenOnce(settingsRepo.current.speechLanguageTag)
+            val speech = speechManager.listenOnce(
+                preferredLocale = settingsRepo.current.speechLanguageTag,
+                timeoutMs = SpeechRecognizerManager.DEFAULT_TIMEOUT_MS
+            )
             if (!deferred.isCompleted && speech is SpeechResult.Success) {
                 when (ConfirmationParser.parse(speech.text)) {
                     ConfirmationDecision.YES -> deferred.complete(true)
                     ConfirmationDecision.NO -> deferred.complete(false)
                     ConfirmationDecision.UNKNOWN -> {
-                        // Do not auto-approve on ambiguous words; let user tap button or cancel
-                        JarvisStateHolder.setStatusNote("Samajh nahi aaya — Haan ya Nahi button dabayein.")
+                        JarvisStateHolder.setState(
+                            AssistantState.CONFIRMING,
+                            "Samajh nahi aaya — Haan ya Nahi button dabayein."
+                        )
                         onUpdateOverlay()
                     }
                 }
@@ -275,10 +408,6 @@ class JarvisOrchestrator(
             JarvisStateHolder.setPendingConfirmation(null)
         }
         return approved
-    }
-
-    private fun JarvisStateHolder.setStatusNote(note: String) {
-        setState(AssistantState.CONFIRMING, note)
     }
 
     private fun buildConfirmationPrompt(action: JarvisAction): String = when (action) {

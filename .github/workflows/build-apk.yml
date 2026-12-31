@@ -53,8 +53,8 @@ jobs:
             echo "name=Jarvis ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
             SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
-            echo "tag=v1.0.0-${GITHUB_RUN_NUMBER}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-            echo "name=Jarvis Debug Build #${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "tag=v2.0.0-${GITHUB_RUN_NUMBER}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "name=Jarvis v2.0.0 (Gemini) Build #${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish APK to GitHub Releases
@@ -63,7 +63,7 @@ jobs:
           tag_name: ${{ steps.release_tag.outputs.tag }}
           name: ${{ steps.release_tag.outputs.name }}
           body: |
-            Automated debug build of **Jarvis** (Android voice assistant for Shahid).
+            Automated debug build of **Jarvis v2.0.0** (Google Gemini `gemini-3.5-flash-lite`, streaming TTS, local fast commands, event-based Accessibility).
             Download `app-debug.apk` below directly on your Android phone and tap to install.
           files: app/build/outputs/apk/debug/app-debug.apk
           make_latest: true

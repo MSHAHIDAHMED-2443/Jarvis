@@ -15,25 +15,25 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.shahid.jarvis.accessibility.JarvisAccessibilityService
-import com.shahid.jarvis.ai.ClaudeClient
+import com.shahid.jarvis.ai.GeminiClient
 import com.shahid.jarvis.data.AppSettings
 import com.shahid.jarvis.data.JarvisAction
-import kotlinx.coroutines.delay
 import java.net.URLEncoder
 
 data class ActionResult(
     val success: Boolean,
     val messageRomanUrdu: String,
-    val spokenOverride: String? = null
+    val spokenOverride: String? = null,
+    val alreadySpoken: Boolean = false
 )
 
 /**
- * Executes every action type returned by Claude.
- * Respects cancellation flag and handles missing permissions / Accessibility Service cleanly.
+ * Executes every action type returned locally or by Gemini.
+ * Uses Gemini Google Search grounding for live search and event-based Accessibility waiting.
  */
 class ActionExecutor(
     private val context: Context,
-    private val claudeClient: ClaudeClient
+    private val geminiClient: GeminiClient
 ) {
 
     private var torchEnabled: Boolean = false
@@ -41,7 +41,8 @@ class ActionExecutor(
     suspend fun execute(
         action: JarvisAction,
         settings: AppSettings,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        onStreamSentence: (String) -> Unit = {}
     ): ActionResult {
         if (isCancelled()) return ActionResult(false, "Cancel kar diya gaya")
 
@@ -51,7 +52,7 @@ class ActionExecutor(
                 is JarvisAction.WhatsAppMessage -> sendWhatsAppMessage(action.contactName, action.message, isCancelled)
                 is JarvisAction.CallContact -> callContact(action.contactName)
                 is JarvisAction.YouTubePlay -> playYouTube(action.query, isCancelled)
-                is JarvisAction.GoogleSearch -> googleSearch(action.query, settings)
+                is JarvisAction.GoogleSearch -> googleSearchGrounded(action.query, settings, onStreamSentence)
                 is JarvisAction.SetAlarm -> setAlarm(action)
                 is JarvisAction.SetTimer -> setTimer(action)
                 is JarvisAction.OpenUrl -> openUrl(action.url)
@@ -71,14 +72,12 @@ class ActionExecutor(
         val pm = context.packageManager
         val target = appOrPackage.trim()
 
-        // 1. Direct package name match
         pm.getLaunchIntentForPackage(target)?.let { intent ->
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            return ActionResult(true, "$target khol diya")
+            return ActionResult(true, "$target khol diya.")
         }
 
-        // 2. Fuzzy label match across installed launchable apps
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(mainIntent, 0)
         val needle = target.lowercase()
@@ -96,12 +95,12 @@ class ActionExecutor(
             val launch = pm.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (launch != null) {
                 context.startActivity(launch)
-                ActionResult(true, "${partial.loadLabel(pm)} khol diya")
+                ActionResult(true, "${partial.loadLabel(pm)} khol diya.")
             } else {
-                ActionResult(false, "$target kholne ka intent nahi mila")
+                ActionResult(false, "$target kholne ka intent nahi mila.")
             }
         } else {
-            ActionResult(false, "$target app phone mein nahi mila")
+            ActionResult(false, "$target app phone mein nahi mila.")
         }
     }
 
@@ -120,12 +119,10 @@ class ActionExecutor(
             context.packageManager.getLaunchIntentForPackage(pkg) != null
         } ?: return ActionResult(false, "Phone mein WhatsApp install nahi hai.")
 
-        // Try direct chat opening via phone number lookup if Contacts permission is granted
         val phoneNumber = findContactPhoneNumber(contactName)
         var openedDirectly = false
         if (phoneNumber != null) {
-            val digitsOnly = phoneNumber.replace(Regex("[^0-9+]"), "")
-                .removePrefix("+")
+            val digitsOnly = phoneNumber.replace(Regex("[^0-9+]"), "").removePrefix("+")
             val normalizedDigits = if (digitsOnly.length == 10) "91$digitsOnly" else digitsOnly
             val encodedMsg = URLEncoder.encode(message, "UTF-8")
             val directIntent = Intent(
@@ -135,13 +132,10 @@ class ActionExecutor(
                 setPackage(whatsappPkg)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            val started = runCatching {
+            openedDirectly = runCatching {
                 context.startActivity(directIntent)
                 true
             }.getOrDefault(false)
-            if (started) {
-                openedDirectly = true
-            }
         }
 
         if (!openedDirectly) {
@@ -151,33 +145,18 @@ class ActionExecutor(
             context.startActivity(launch)
         }
 
-        if (isCancelled()) return ActionResult(false, "Cancel kar diya gaya")
+        if (isCancelled()) return ActionResult(false, "Cancel kar diya gaya.")
 
-        // If opened directly with text prefilled, wait a moment and tap Send
-        return if (openedDirectly) {
-            delay(1300)
-            val result = a11y.automateWhatsAppSend(
-                contactName = contactName,
-                message = message,
-                openedDirectlyToChat = true,
-                isCancelled = isCancelled
-            )
-            result.fold(
-                onSuccess = { ActionResult(true, "$contactName ko WhatsApp message bhej diya.") },
-                onFailure = { err -> ActionResult(false, err.message ?: "WhatsApp send fail hua") }
-            )
-        } else {
-            val result = a11y.automateWhatsAppSend(
-                contactName = contactName,
-                message = message,
-                openedDirectlyToChat = false,
-                isCancelled = isCancelled
-            )
-            result.fold(
-                onSuccess = { ActionResult(true, "$contactName ko WhatsApp message bhej diya.") },
-                onFailure = { err -> ActionResult(false, err.message ?: "WhatsApp send fail hua") }
-            )
-        }
+        val result = a11y.automateWhatsAppSend(
+            contactName = contactName,
+            message = message,
+            openedDirectlyToChat = openedDirectly,
+            isCancelled = isCancelled
+        )
+        return result.fold(
+            onSuccess = { ActionResult(true, "$contactName ko WhatsApp message bhej diya.") },
+            onFailure = { err -> ActionResult(false, err.message ?: "WhatsApp send fail hua.") }
+        )
     }
 
     private fun callContact(contactName: String): ActionResult {
@@ -203,7 +182,7 @@ class ActionExecutor(
         return if (hasCallPermission) {
             ActionResult(true, "$contactName ko call laga di.")
         } else {
-            ActionResult(true, "$contactName ka number dialer mein khol diya. Phone permission dekar direct call enabled karein.")
+            ActionResult(true, "$contactName ka number dialer mein khol diya.")
         }
     }
 
@@ -232,18 +211,26 @@ class ActionExecutor(
         }
     }
 
-    private suspend fun googleSearch(query: String, settings: AppSettings): ActionResult {
-        val summaryResult = claudeClient.searchAndSummarize(settings, query)
+    private suspend fun googleSearchGrounded(
+        query: String,
+        settings: AppSettings,
+        onStreamSentence: (String) -> Unit
+    ): ActionResult {
+        var streamedAny = false
+        val summaryResult = geminiClient.streamLiveSearchAnswer(settings, query) { sentence ->
+            streamedAny = true
+            onStreamSentence(sentence)
+        }
         return summaryResult.fold(
             onSuccess = { summary ->
                 ActionResult(
                     success = true,
                     messageRomanUrdu = summary,
-                    spokenOverride = summary
+                    spokenOverride = summary,
+                    alreadySpoken = streamedAny
                 )
             },
             onFailure = {
-                // Fallback: open Google search in browser
                 val encoded = URLEncoder.encode(query, "UTF-8")
                 openUrl("https://www.google.com/search?q=$encoded")
                 ActionResult(true, "Google par '$query' khol diya.")
@@ -368,14 +355,10 @@ class ActionExecutor(
         if (screenText.isBlank()) {
             return ActionResult(false, "Screen par koi text nahi mila.")
         }
-        val answer = claudeClient.answerAboutScreen(settings, screenText, question)
+        val answer = geminiClient.answerAboutScreen(settings, screenText, question)
         return answer.fold(
-            onSuccess = { reply ->
-                ActionResult(true, reply, spokenOverride = reply)
-            },
-            onFailure = { err ->
-                ActionResult(false, err.message ?: "Screen text analyze nahi ho saka.")
-            }
+            onSuccess = { reply -> ActionResult(true, reply, spokenOverride = reply) },
+            onFailure = { err -> ActionResult(false, err.message ?: "Screen text analyze nahi ho saka.") }
         )
     }
 
@@ -383,22 +366,16 @@ class ActionExecutor(
         val a11y = JarvisAccessibilityService.instance
             ?: return ActionResult(false, "Tap karne ke liye Accessibility Service on karein.")
         val ok = a11y.tapText(text)
-        return if (ok) {
-            ActionResult(true, "'$text' par tap kar diya.")
-        } else {
-            ActionResult(false, "Screen par '$text' nahi mila.")
-        }
+        return if (ok) ActionResult(true, "'$text' par tap kar diya.")
+        else ActionResult(false, "Screen par '$text' nahi mila.")
     }
 
     private fun scroll(direction: String): ActionResult {
         val a11y = JarvisAccessibilityService.instance
             ?: return ActionResult(false, "Scroll ke liye Accessibility Service on karein.")
         val ok = a11y.scroll(direction)
-        return if (ok) {
-            ActionResult(true, "$direction scroll kar diya.")
-        } else {
-            ActionResult(false, "Scroll nahi ho saka.")
-        }
+        return if (ok) ActionResult(true, "$direction scroll kar diya.")
+        else ActionResult(false, "Scroll nahi ho saka.")
     }
 
     private fun performBack(): ActionResult {

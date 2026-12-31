@@ -146,10 +146,10 @@ fun HomeScreen(
         }
 
         // Warnings if API key or core permissions missing
-        if (settings.claudeApiKey.isBlank()) {
+        if (settings.geminiApiKey.isBlank()) {
             Spacer(modifier = Modifier.height(10.dp))
             WarningBanner(
-                text = "Claude API key abhi daali nahi hai. Settings mein ja kar API key paste karein.",
+                text = "Google AI Studio API key set nahi hai. Settings mein ja kar paste karein (simple commands phir bhi chalenge!).",
                 buttonLabel = "Settings",
                 onClick = onOpenSettings
             )
@@ -188,8 +188,12 @@ fun HomeScreen(
         )
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = uiState.statusDetail.ifBlank { uiState.wakeWordStatus },
-            color = JarvisTextMuted,
+            text = if (uiState.assistantState == AssistantState.LISTENING && uiState.lastTranscript.isNotBlank()) {
+                "\"${uiState.lastTranscript}\""
+            } else {
+                uiState.statusDetail.ifBlank { uiState.wakeWordStatus }
+            },
+            color = if (uiState.assistantState == AssistantState.ERROR) JarvisRed else JarvisTextMuted,
             fontSize = 12.sp
         )
 

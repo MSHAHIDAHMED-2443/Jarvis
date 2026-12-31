@@ -1,12 +1,12 @@
 package com.shahid.jarvis
 
-import com.shahid.jarvis.ai.ClaudeJsonParser
+import com.shahid.jarvis.ai.GeminiJsonParser
 import com.shahid.jarvis.data.JarvisAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class ClaudeJsonParserTest {
+class GeminiJsonParserTest {
 
     @Test
     fun parsesStrictJsonWithMultipleActions() {
@@ -23,7 +23,7 @@ class ClaudeJsonParserTest {
             }
         """.trimIndent()
 
-        val result = ClaudeJsonParser.parseJarvisResponse(raw)
+        val result = GeminiJsonParser.parseJarvisResponse(raw)
         assertEquals("Ji Shahid, YouTube khol raha hoon aur 7 baje ka alarm laga raha hoon.", result.reply)
         assertEquals(5, result.actions.size)
         assertEquals(JarvisAction.YouTubePlay("Arijit Singh"), result.actions[0])
@@ -46,7 +46,7 @@ class ClaudeJsonParserTest {
             ```
         """.trimIndent()
 
-        val result = ClaudeJsonParser.parseJarvisResponse(raw)
+        val result = GeminiJsonParser.parseJarvisResponse(raw)
         assertEquals(1, result.actions.size)
         val action = result.actions[0] as JarvisAction.WhatsAppMessage
         assertEquals("Ali", action.contactName)
@@ -72,7 +72,7 @@ class ClaudeJsonParserTest {
             }
         """.trimIndent()
 
-        val result = ClaudeJsonParser.parseJarvisResponse(raw)
+        val result = GeminiJsonParser.parseJarvisResponse(raw)
         assertEquals(8, result.actions.size)
         assertEquals(JarvisAction.OpenApp("com.whatsapp"), result.actions[0])
         assertEquals(JarvisAction.CallContact("Ammi"), result.actions[1])
@@ -87,12 +87,12 @@ class ClaudeJsonParserTest {
     @Test
     fun ignoresUnknownActionAndFallsBackOnPlainText() {
         val unknown = """{"reply":"Ok","actions":[{"type":"spend_money","amount":500}]}"""
-        val res1 = ClaudeJsonParser.parseJarvisResponse(unknown)
+        val res1 = GeminiJsonParser.parseJarvisResponse(unknown)
         assertEquals("Ok", res1.reply)
         assertTrue(res1.actions.isEmpty())
 
         val plain = "Aaj mausam suhana hai Shahid."
-        val res2 = ClaudeJsonParser.parseJarvisResponse(plain)
+        val res2 = GeminiJsonParser.parseJarvisResponse(plain)
         assertEquals(plain, res2.reply)
         assertTrue(res2.actions.isEmpty())
     }

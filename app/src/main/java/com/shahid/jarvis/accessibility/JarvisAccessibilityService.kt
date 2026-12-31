@@ -8,20 +8,26 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Jarvis AccessibilityService:
- * - Reads visible screen text (for read_screen action)
- * - Finds nodes by text / contentDescription / resourceId / class
- * - Clicks nodes (with fallback to clickable ancestor or gesture tap)
- * - Types text into focused/editable inputs via ACTION_SET_TEXT
- * - Scrolls forward/backward/left/right
- * - Performs global actions (back, home, recents)
- * - Automation helpers for WhatsApp sending and YouTube first-video playback
+ * - Uses event-based waiting driven directly by onAccessibilityEvent() instead of fixed delays.
+ * - Reads visible screen text (for read_screen action).
+ * - Finds nodes by text / contentDescription / resourceId / editable type.
+ * - Clicks nodes (with fallback to clickable ancestor or gesture tap), types text, scrolls, global back/home.
  */
 class JarvisAccessibilityService : AccessibilityService() {
+
+    private val eventSeq = AtomicLong(0L)
+    private val windowEventVersion = MutableStateFlow(0L)
+
+    var lastPackageName: String = ""
+        private set
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -30,9 +36,9 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.packageName != null) {
-            lastPackageName = event.packageName.toString()
-        }
+        event?.packageName?.let { lastPackageName = it.toString() }
+        // Wake up any event-based waiter immediately when UI state or content changes
+        windowEventVersion.value = eventSeq.incrementAndGet()
     }
 
     override fun onInterrupt() {
@@ -44,26 +50,21 @@ class JarvisAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    var lastPackageName: String = ""
-        private set
-
     fun performBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun performHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
 
     /**
-     * Collects visible text from the active window, capped to keep Claude token usage bounded.
+     * Collects visible text from the active window, skipping Jarvis's own overlay.
      */
-    fun captureScreenText(maxChars: Int = 5000): String {
+    fun captureScreenText(maxChars: Int = 4000): String {
         val root = rootInActiveWindow ?: return ""
         val sb = StringBuilder()
         val seen = LinkedHashSet<String>()
 
         fun traverse(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 25 || sb.length >= maxChars) return
-            val pkg = node.packageName?.toString() ?: ""
-            // Skip our own overlay text so we don't feed Jarvis's own status back as screen content
-            if (pkg == packageName) return
+            if (node.packageName?.toString() == packageName) return
 
             val text = node.text?.toString()?.trim()
             val desc = node.contentDescription?.toString()?.trim()
@@ -76,8 +77,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             for (i in 0 until node.childCount) {
                 if (sb.length >= maxChars) break
-                val child = node.getChild(i)
-                traverse(child, depth + 1)
+                traverse(node.getChild(i), depth + 1)
             }
         }
 
@@ -102,9 +102,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 (text.isNotEmpty() && text.contains(needle)) ||
                     (desc.isNotEmpty() && desc.contains(needle))
             }
-            if (hit) {
-                matches.add(node)
-            }
+            if (hit) matches.add(node)
             for (i in 0 until node.childCount) {
                 visit(node.getChild(i))
             }
@@ -152,7 +150,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             current = current.parent
             hops++
         }
-        // Fallback: tap center coordinates using gesture dispatch
         return node?.let { tapNodeBounds(it) } ?: false
     }
 
@@ -166,7 +163,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     fun tapPoint(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 70))
             .build()
         return dispatchGesture(gesture, null, null)
     }
@@ -193,7 +190,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         val dir = direction.trim().lowercase()
         val root = rootInActiveWindow
 
-        // First try native scrollable container action
         if (root != null) {
             val action = when (dir) {
                 "up", "previous", "backward", "left" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
@@ -205,7 +201,6 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Fallback to swipe gesture across screen
         val dm = resources.displayMetrics
         val cx = dm.widthPixels / 2f
         val cy = dm.heightPixels / 2f
@@ -223,13 +218,13 @@ class JarvisAccessibilityService : AccessibilityService() {
                 path.moveTo(dm.widthPixels * 0.80f, cy)
                 path.lineTo(dm.widthPixels * 0.20f, cy)
             }
-            else -> { // down
+            else -> {
                 path.moveTo(cx, dm.heightPixels * 0.78f)
                 path.lineTo(cx, dm.heightPixels * 0.30f)
             }
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 280))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 250))
             .build()
         return dispatchGesture(gesture, null, null)
     }
@@ -245,9 +240,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * WhatsApp automation helper:
-     * If WhatsApp is already open on the target chat (via direct phone intent), it types & taps Send.
-     * Otherwise it taps Search, searches the contact name, opens the matching chat, types message, and taps Send.
+     * Event-based WhatsApp automation: waits for actual window/node events instead of fixed sleeps.
      */
     suspend fun automateWhatsAppSend(
         contactName: String,
@@ -256,90 +249,74 @@ class JarvisAccessibilityService : AccessibilityService() {
         isCancelled: () -> Boolean
     ): Result<String> {
         val pkgCandidates = listOf("com.whatsapp", "com.whatsapp.w4b")
-        // Wait for WhatsApp window to come to foreground
-        waitUntil(timeoutMs = 5000, isCancelled = isCancelled) {
+
+        val whatsappVisible = awaitEvent(timeoutMs = 5000, isCancelled = isCancelled) {
             rootInActiveWindow?.packageName?.toString() in pkgCandidates
         }
         if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
+        if (!whatsappVisible) return Result.failure(Exception("WhatsApp screen nahi khuli"))
 
         if (!openedDirectlyToChat) {
-            // Step 1: Click Search icon / bar
-            val searchNodes = pkgCandidates.flatMap { pkg ->
-                findNodesByViewId("$pkg:id/menuitem_search")
-            } + findNodesByText("Search", exact = false) + findNodesByText("Ask Meta AI or Search", exact = false)
-
-            val searchBtn = searchNodes.firstOrNull { it.packageName?.toString() in pkgCandidates }
+            // Wait for Search button/bar to appear
+            val searchBtn = awaitNode(timeoutMs = 3500, isCancelled = isCancelled) {
+                (pkgCandidates.flatMap { pkg -> findNodesByViewId("$pkg:id/menuitem_search") } +
+                    findNodesByText("Search", exact = false) +
+                    findNodesByText("Ask Meta AI or Search", exact = false))
+                    .firstOrNull { it.packageName?.toString() in pkgCandidates }
+            }
+            if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
             if (searchBtn != null) {
                 clickNodeOrAncestor(searchBtn)
-                delay(650)
-            } else {
-                // Retry once more after short wait
-                delay(700)
-                val retry = findNodesByText("Search", exact = false)
-                    .firstOrNull { it.packageName?.toString() in pkgCandidates }
-                if (retry != null) {
-                    clickNodeOrAncestor(retry)
-                    delay(650)
-                }
             }
-            if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
 
-            // Step 2: Type contact name into search input
-            val searchInput = findEditableNodes().firstOrNull { it.packageName?.toString() in pkgCandidates }
-                ?: return Result.failure(Exception("WhatsApp search bar nahi mila"))
+            // Wait for search EditText node event
+            val searchInput = awaitNode(timeoutMs = 3500, isCancelled = isCancelled) {
+                findEditableNodes().firstOrNull { it.packageName?.toString() in pkgCandidates }
+            } ?: return Result.failure(Exception("WhatsApp search bar nahi mila"))
+
+            if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
             typeText(searchInput, contactName)
-            delay(1300)
-            if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
 
-            // Step 3: Click matching contact row
-            val rowMatches = pkgCandidates.flatMap { pkg ->
-                findNodesByViewId("$pkg:id/conversations_row_contact_name")
-            }.filter {
-                it.text?.toString()?.contains(contactName, ignoreCase = true) == true
-            }.ifEmpty {
-                findNodesByText(contactName, exact = false).filter {
-                    val isSearchInput = it.isEditable
-                    !isSearchInput && it.packageName?.toString() in pkgCandidates
+            // Wait for matching contact row to render in search results
+            val contactNode = awaitNode(timeoutMs = 4500, isCancelled = isCancelled) {
+                pkgCandidates.flatMap { pkg ->
+                    findNodesByViewId("$pkg:id/conversations_row_contact_name")
+                }.firstOrNull {
+                    it.text?.toString()?.contains(contactName, ignoreCase = true) == true
+                } ?: findNodesByText(contactName, exact = false).firstOrNull {
+                    !it.isEditable && it.packageName?.toString() in pkgCandidates
                 }
-            }
+            } ?: return Result.failure(Exception("WhatsApp mein '$contactName' nahi mila"))
 
-            val contactNode = rowMatches.firstOrNull()
-                ?: return Result.failure(Exception("WhatsApp mein '$contactName' nahi mila"))
+            if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
             if (!clickNodeOrAncestor(contactNode)) {
                 return Result.failure(Exception("Contact chat khol nahi saka"))
             }
-            delay(1100)
-        } else {
-            delay(900)
         }
+
+        // Wait for message entry field event
+        val entryNode = awaitNode(timeoutMs = 4500, isCancelled = isCancelled) {
+            pkgCandidates.flatMap { pkg -> findNodesByViewId("$pkg:id/entry") }.firstOrNull()
+                ?: findEditableNodes().lastOrNull { it.packageName?.toString() in pkgCandidates }
+        } ?: return Result.failure(Exception("WhatsApp message box nahi mila"))
 
         if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
+        val existingText = entryNode.text?.toString().orEmpty()
+        if (!openedDirectlyToChat || existingText.isBlank()) {
+            if (!typeText(entryNode, message)) {
+                return Result.failure(Exception("Message type nahi ho saka"))
+            }
+        }
 
-        // Step 4: Find message input field (entry) and set text
-        var entryNode: AccessibilityNodeInfo? = null
-        waitUntil(timeoutMs = 3500, isCancelled = isCancelled) {
-            entryNode = pkgCandidates.flatMap { pkg ->
-                findNodesByViewId("$pkg:id/entry")
-            }.firstOrNull() ?: findEditableNodes().lastOrNull { it.packageName?.toString() in pkgCandidates }
-            entryNode != null
-        }
-        val targetEntry = entryNode
-            ?: return Result.failure(Exception("WhatsApp message box nahi mila"))
-        if (!typeText(targetEntry, message)) {
-            return Result.failure(Exception("Message type nahi ho saka"))
-        }
-        delay(550)
+        // Wait for Send button to appear after text is populated
+        val sendBtn = awaitNode(timeoutMs = 3500, isCancelled = isCancelled) {
+            (pkgCandidates.flatMap { pkg -> findNodesByViewId("$pkg:id/send") } +
+                findNodesByText("Send", exact = true))
+                .firstOrNull { it.packageName?.toString() in pkgCandidates && it.isEnabled }
+        } ?: return Result.failure(Exception("WhatsApp Send button nahi mila"))
+
         if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
-
-        // Step 5: Click Send button
-        val sendCandidates = pkgCandidates.flatMap { pkg ->
-            findNodesByViewId("$pkg:id/send")
-        } + findNodesByText("Send", exact = true)
-
-        val sendBtn = sendCandidates.firstOrNull { it.packageName?.toString() in pkgCandidates }
-            ?: return Result.failure(Exception("WhatsApp Send button nahi mila"))
-        val sent = clickNodeOrAncestor(sendBtn)
-        return if (sent) {
+        return if (clickNodeOrAncestor(sendBtn)) {
             Result.success("WhatsApp message bhej diya gaya")
         } else {
             Result.failure(Exception("Send button tap nahi ho saka"))
@@ -347,76 +324,104 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * YouTube automation helper: waits for search results and clicks the first video item.
+     * Event-based YouTube automation: waits for video result node events instead of fixed sleep.
      */
     suspend fun automateYouTubePlayFirstVideo(isCancelled: () -> Boolean): Result<String> {
         val ytPkg = "com.google.android.youtube"
-        waitUntil(timeoutMs = 5000, isCancelled = isCancelled) {
+        val ytVisible = awaitEvent(timeoutMs = 5000, isCancelled = isCancelled) {
             rootInActiveWindow?.packageName?.toString() == ytPkg
         }
-        delay(1800)
         if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
+        if (!ytVisible) return Result.failure(Exception("YouTube screen nahi khuli"))
 
-        // Heuristic 1: Try tapping nodes in the results region with video-like descriptions
-        val root = rootInActiveWindow ?: return Result.failure(Exception("YouTube screen nahi mili"))
         val dm = resources.displayMetrics
         val minTopY = (dm.heightPixels * 0.16f).toInt()
         val maxTopY = (dm.heightPixels * 0.72f).toInt()
 
-        var firstVideoNode: AccessibilityNodeInfo? = null
-        fun findCandidate(node: AccessibilityNodeInfo?) {
-            if (node == null || firstVideoNode != null) return
-            if (node.packageName?.toString() == ytPkg) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                val desc = node.contentDescription?.toString().orEmpty()
-                val text = node.text?.toString().orEmpty()
-                val isLikelyVideo = (desc.contains("minute", true) ||
-                    desc.contains("second", true) ||
-                    desc.contains("views", true) ||
-                    desc.contains("ago", true) ||
-                    desc.contains("hours", true) ||
-                    (node.isClickable && rect.width() > dm.widthPixels * 0.7f && rect.height() in 140..900)) &&
-                    !desc.contains("Search", true) &&
-                    !text.equals("Filters", true)
+        val firstVideoNode = awaitNode(timeoutMs = 4500, isCancelled = isCancelled) {
+            val root = rootInActiveWindow ?: return@awaitNode null
+            var match: AccessibilityNodeInfo? = null
+            fun findCandidate(node: AccessibilityNodeInfo?) {
+                if (node == null || match != null) return
+                if (node.packageName?.toString() == ytPkg) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    val desc = node.contentDescription?.toString().orEmpty()
+                    val text = node.text?.toString().orEmpty()
+                    val isLikelyVideo = (desc.contains("minute", true) ||
+                        desc.contains("second", true) ||
+                        desc.contains("views", true) ||
+                        desc.contains("ago", true) ||
+                        desc.contains("hours", true) ||
+                        (node.isClickable && rect.width() > dm.widthPixels * 0.7f && rect.height() in 140..900)) &&
+                        !desc.contains("Search", true) &&
+                        !text.equals("Filters", true)
 
-                if (rect.top in minTopY..maxTopY && rect.height() >= 80 && isLikelyVideo) {
-                    firstVideoNode = node
-                    return
+                    if (rect.top in minTopY..maxTopY && rect.height() >= 80 && isLikelyVideo) {
+                        match = node
+                        return
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    findCandidate(node.getChild(i))
                 }
             }
-            for (i in 0 until node.childCount) {
-                findCandidate(node.getChild(i))
-            }
+            findCandidate(root)
+            match
         }
-        findCandidate(root)
 
+        if (isCancelled()) return Result.failure(Exception("Cancel kar diya gaya"))
         if (firstVideoNode != null && clickNodeOrAncestor(firstVideoNode)) {
             return Result.success("YouTube video chala di gayi")
         }
 
-        // Heuristic 2: Fallback tap at typical first-video result position below header/filter chips
-        val tapped = tapPoint(dm.widthPixels * 0.5f, dm.heightPixels * 0.32f)
-        return if (tapped) {
+        return if (tapPoint(dm.widthPixels * 0.5f, dm.heightPixels * 0.32f)) {
             Result.success("Pehli YouTube video par tap kiya")
         } else {
             Result.failure(Exception("YouTube video click nahi ho saki"))
         }
     }
 
-    private suspend fun waitUntil(
+    /**
+     * Suspends reactively on AccessibilityEvent updates until [condition] returns true or times out.
+     */
+    private suspend fun awaitEvent(
         timeoutMs: Long,
-        intervalMs: Long = 250L,
         isCancelled: () -> Boolean,
         condition: () -> Boolean
     ): Boolean {
-        val start = System.currentTimeMillis()
-        while (System.currentTimeMillis() - start < timeoutMs) {
-            if (isCancelled()) return false
-            if (condition()) return true
-            delay(intervalMs)
+        if (isCancelled()) return false
+        if (condition()) return true
+        val matched = withTimeoutOrNull(timeoutMs) {
+            windowEventVersion.first {
+                isCancelled() || condition()
+            }
         }
-        return false
+        return matched != null && !isCancelled() && condition()
+    }
+
+    /**
+     * Suspends reactively on AccessibilityEvent updates until [finder] returns a non-null node or times out.
+     */
+    private suspend fun awaitNode(
+        timeoutMs: Long,
+        isCancelled: () -> Boolean,
+        finder: () -> AccessibilityNodeInfo?
+    ): AccessibilityNodeInfo? {
+        if (isCancelled()) return null
+        finder()?.let { return it }
+        var found: AccessibilityNodeInfo? = null
+        withTimeoutOrNull(timeoutMs) {
+            windowEventVersion.first {
+                if (isCancelled()) {
+                    true
+                } else {
+                    found = finder()
+                    found != null
+                }
+            }
+        }
+        return if (isCancelled()) null else found
     }
 
     companion object {

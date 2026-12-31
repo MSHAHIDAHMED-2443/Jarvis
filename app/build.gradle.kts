@@ -13,8 +13,8 @@ android {
         applicationId = "com.shahid.jarvis"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -78,7 +78,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Encrypted storage for Claude API key and sensitive credentials
+    // Encrypted storage for Google AI Studio API key and sensitive credentials
     implementation("androidx.security:security-crypto:1.1.0")
 
     // Networking & JSON

@@ -9,6 +9,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 sealed class SpeechResult {
@@ -18,9 +19,10 @@ sealed class SpeechResult {
 }
 
 /**
- * Wraps Android SpeechRecognizer with automatic fallback chain:
- * preferred language (default ur-IN) -> hi-IN -> en-IN.
- * Keeps recognized text exactly as heard.
+ * Wraps Android SpeechRecognizer with:
+ * - Instant partial result callback so recognized text shows immediately
+ * - Strict 10-second total timeout with a clear Roman Urdu error
+ * - Automatic fallback chain: preferred locale (default ur-IN) -> hi-IN -> en-IN
  */
 class SpeechRecognizerManager(private val context: Context) {
 
@@ -29,26 +31,37 @@ class SpeechRecognizerManager(private val context: Context) {
 
     suspend fun listenOnce(
         preferredLocale: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
         onPartialResult: (String) -> Unit = {}
     ): SpeechResult {
         val locales = buildFallbackChain(preferredLocale)
         var lastError: SpeechResult.Error? = null
 
-        for (locale in locales) {
-            when (val result = recognizeWithLocale(locale, onPartialResult)) {
-                is SpeechResult.Success -> return result
-                is SpeechResult.Cancelled -> return SpeechResult.Cancelled
-                is SpeechResult.Error -> {
-                    lastError = result
-                    // Only fallback immediately on language/recognizer unavailability errors
-                    val shouldTryNext = result.code == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                        result.code == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                        result.code == SpeechRecognizer.ERROR_NO_MATCH
-                    if (!shouldTryNext) return result
+        val result = withTimeoutOrNull(timeoutMs) {
+            for (locale in locales) {
+                when (val attempt = recognizeWithLocale(locale, onPartialResult)) {
+                    is SpeechResult.Success -> return@withTimeoutOrNull attempt
+                    is SpeechResult.Cancelled -> return@withTimeoutOrNull SpeechResult.Cancelled
+                    is SpeechResult.Error -> {
+                        lastError = attempt
+                        val shouldTryNext = attempt.code == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                            attempt.code == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                            attempt.code == SpeechRecognizer.ERROR_NO_MATCH
+                        if (!shouldTryNext) return@withTimeoutOrNull attempt
+                    }
                 }
             }
+            lastError ?: SpeechResult.Error("Kuch sunai nahi diya. Dobara boliye.", SpeechRecognizer.ERROR_NO_MATCH)
         }
-        return lastError ?: SpeechResult.Error("Kuch sunai nahi diya", SpeechRecognizer.ERROR_NO_MATCH)
+
+        if (result == null) {
+            cancel()
+            return SpeechResult.Error(
+                "10 second mein koi awaaz nahi mili. Dobara try karein.",
+                ERROR_TIMEOUT
+            )
+        }
+        return result
     }
 
     fun cancel() {
@@ -77,7 +90,7 @@ class SpeechRecognizerManager(private val context: Context) {
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
                 if (cont.isActive) {
-                    cont.resume(SpeechResult.Error("Speech recognition service available nahi hai", -1))
+                    cont.resume(SpeechResult.Error("Speech recognition service available nahi hai.", -1))
                 }
                 return@post
             }
@@ -112,9 +125,11 @@ class SpeechRecognizerManager(private val context: Context) {
                     cleanup(recognizer)
                     if (cont.isActive) {
                         if (text.isNotEmpty()) {
+                            // Push final recognized text immediately too
+                            onPartialResult(text)
                             cont.resume(SpeechResult.Success(text, localeTag))
                         } else {
-                            cont.resume(SpeechResult.Error("Koi alfaaz samajh nahi aaye", SpeechRecognizer.ERROR_NO_MATCH))
+                            cont.resume(SpeechResult.Error("Koi alfaaz samajh nahi aaye. Dobara boliye.", SpeechRecognizer.ERROR_NO_MATCH))
                         }
                     }
                 }
@@ -137,6 +152,8 @@ class SpeechRecognizerManager(private val context: Context) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             }
 
@@ -165,14 +182,19 @@ class SpeechRecognizerManager(private val context: Context) {
     }
 
     private fun errorMessage(code: Int): String = when (code) {
-        SpeechRecognizer.ERROR_AUDIO -> "Audio recording mein masla aaya"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission nahi hai"
-        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error (Speech)"
-        SpeechRecognizer.ERROR_NO_MATCH -> "Kuch samajh nahi aaya, dobara boliye"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer busy hai"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Awaaz nahi aayi"
+        SpeechRecognizer.ERROR_AUDIO -> "Audio recording mein masla aaya."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission nahi hai."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error (Speech)."
+        SpeechRecognizer.ERROR_NO_MATCH -> "Kuch samajh nahi aaya, dobara boliye."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer busy hai."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "10 second mein awaaz nahi aayi."
         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Language pack available nahi hai"
-        else -> "Speech error ($code)"
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Language pack available nahi hai."
+        else -> "Speech error ($code)."
+    }
+
+    companion object {
+        const val DEFAULT_TIMEOUT_MS = 10_000L
+        const val ERROR_TIMEOUT = -10
     }
 }

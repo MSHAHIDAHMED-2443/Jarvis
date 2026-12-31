@@ -10,13 +10,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Stores Claude API key and sensitive credentials in EncryptedSharedPreferences.
- * Non-sensitive preferences live alongside in the same repository for easy observation.
+ * Stores the Google AI Studio API key and sensitive settings in EncryptedSharedPreferences.
+ * Never hardcodes or logs API keys.
  */
+@Suppress("DEPRECATION")
 class SecureSettingsRepository private constructor(context: Context) {
 
     private val appContext = context.applicationContext
-
     private val prefs: SharedPreferences = createEncryptedPrefs(appContext)
 
     private val _settings = MutableStateFlow(loadSettings())
@@ -39,7 +39,6 @@ class SecureSettingsRepository private constructor(context: Context) {
             )
         } catch (e: Exception) {
             Log.e(TAG, "EncryptedSharedPreferences init failed, recreating secure store", e)
-            // Recover cleanly if Android Keystore key was invalidated after backup/restore
             context.deleteSharedPreferences(SECURE_PREFS_NAME)
             try {
                 val masterKey = MasterKey.Builder(context)
@@ -53,7 +52,7 @@ class SecureSettingsRepository private constructor(context: Context) {
                     EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
                 )
             } catch (e2: Exception) {
-                Log.e(TAG, "EncryptedSharedPreferences unavailable on this device, falling back to private prefs", e2)
+                Log.e(TAG, "EncryptedSharedPreferences unavailable, falling back to private prefs", e2)
                 context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
             }
         }
@@ -65,7 +64,7 @@ class SecureSettingsRepository private constructor(context: Context) {
             .getOrDefault(WakeWordEngineType.VOSK)
 
         return AppSettings(
-            claudeApiKey = prefs.getString(KEY_CLAUDE_API_KEY, "") ?: "",
+            geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "") ?: "",
             modelName = prefs.getString(KEY_MODEL_NAME, AppSettings.DEFAULT_MODEL)
                 ?.takeIf { it.isNotBlank() } ?: AppSettings.DEFAULT_MODEL,
             speechLanguageTag = prefs.getString(KEY_SPEECH_LANG, SpeechLanguageOption.URDU_INDIA.tag)
@@ -75,8 +74,6 @@ class SecureSettingsRepository private constructor(context: Context) {
             picovoiceAccessKey = prefs.getString(KEY_PICOVOICE_ACCESS_KEY, "") ?: "",
             picovoiceKeywordPath = prefs.getString(KEY_PICOVOICE_KEYWORD_PATH, "") ?: "",
             voskModelPath = prefs.getString(KEY_VOSK_MODEL_PATH, "") ?: "",
-            googleSearchApiKey = prefs.getString(KEY_GOOGLE_SEARCH_API_KEY, "") ?: "",
-            googleSearchCx = prefs.getString(KEY_GOOGLE_SEARCH_CX, "") ?: "",
             onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false),
             autoStartService = prefs.getBoolean(KEY_AUTO_START_SERVICE, true)
         )
@@ -85,7 +82,7 @@ class SecureSettingsRepository private constructor(context: Context) {
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         prefs.edit()
-            .putString(KEY_CLAUDE_API_KEY, next.claudeApiKey.trim())
+            .putString(KEY_GEMINI_API_KEY, next.geminiApiKey.trim())
             .putString(KEY_MODEL_NAME, next.modelName.trim().ifBlank { AppSettings.DEFAULT_MODEL })
             .putString(KEY_SPEECH_LANG, next.speechLanguageTag)
             .putBoolean(KEY_CONFIRMATIONS_ENABLED, next.confirmationsEnabled)
@@ -93,8 +90,6 @@ class SecureSettingsRepository private constructor(context: Context) {
             .putString(KEY_PICOVOICE_ACCESS_KEY, next.picovoiceAccessKey.trim())
             .putString(KEY_PICOVOICE_KEYWORD_PATH, next.picovoiceKeywordPath.trim())
             .putString(KEY_VOSK_MODEL_PATH, next.voskModelPath.trim())
-            .putString(KEY_GOOGLE_SEARCH_API_KEY, next.googleSearchApiKey.trim())
-            .putString(KEY_GOOGLE_SEARCH_CX, next.googleSearchCx.trim())
             .putBoolean(KEY_ONBOARDING_COMPLETED, next.onboardingCompleted)
             .putBoolean(KEY_AUTO_START_SERVICE, next.autoStartService)
             .apply()
@@ -106,7 +101,7 @@ class SecureSettingsRepository private constructor(context: Context) {
         const val SECURE_PREFS_NAME = "jarvis_secure_prefs"
         private const val FALLBACK_PREFS_NAME = "jarvis_private_prefs"
 
-        private const val KEY_CLAUDE_API_KEY = "claude_api_key"
+        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_MODEL_NAME = "model_name"
         private const val KEY_SPEECH_LANG = "speech_language_tag"
         private const val KEY_CONFIRMATIONS_ENABLED = "confirmations_enabled"
@@ -114,8 +109,6 @@ class SecureSettingsRepository private constructor(context: Context) {
         private const val KEY_PICOVOICE_ACCESS_KEY = "picovoice_access_key"
         private const val KEY_PICOVOICE_KEYWORD_PATH = "picovoice_keyword_path"
         private const val KEY_VOSK_MODEL_PATH = "vosk_model_path"
-        private const val KEY_GOOGLE_SEARCH_API_KEY = "google_search_api_key"
-        private const val KEY_GOOGLE_SEARCH_CX = "google_search_cx"
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
         private const val KEY_AUTO_START_SERVICE = "auto_start_service"
 

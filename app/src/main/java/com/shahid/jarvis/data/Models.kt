@@ -11,8 +11,8 @@ enum class AssistantState(val labelRomanUrdu: String) {
 }
 
 enum class WakeWordEngineType(val displayName: String) {
-    PORCUPINE("Picovoice Porcupine (Custom .ppn)"),
-    VOSK("Vosk Offline (Hey Shahid)"),
+    VOSK("Vosk Offline (Default — Koi key nahi chahiye)"),
+    PORCUPINE("Picovoice Porcupine (Optional — AccessKey + .ppn)"),
     OFF("Band (Sirf button/widget)")
 }
 
@@ -25,7 +25,7 @@ enum class SpeechLanguageOption(val tag: String, val displayName: String) {
 }
 
 data class AppSettings(
-    val claudeApiKey: String = "",
+    val geminiApiKey: String = "",
     val modelName: String = DEFAULT_MODEL,
     val speechLanguageTag: String = SpeechLanguageOption.URDU_INDIA.tag,
     val confirmationsEnabled: Boolean = true,
@@ -33,18 +33,15 @@ data class AppSettings(
     val picovoiceAccessKey: String = "",
     val picovoiceKeywordPath: String = "",
     val voskModelPath: String = "",
-    val googleSearchApiKey: String = "",
-    val googleSearchCx: String = "",
     val onboardingCompleted: Boolean = false,
     val autoStartService: Boolean = true
 ) {
     companion object {
-        const val DEFAULT_MODEL = "claude-sonnet-4-20250514"
+        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
         val PRESET_MODELS = listOf(
-            "claude-sonnet-4-20250514",
-            "claude-3-7-sonnet-20250219",
-            "claude-3-5-sonnet-20241022",
-            "claude-3-5-haiku-20241022"
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.1-flash-lite"
         )
     }
 }
@@ -99,7 +96,7 @@ data class JarvisResponse(
 )
 
 data class ChatTurn(
-    val role: String, // "user" or "assistant"
+    val role: String, // "user" or "model"
     val content: String,
     val timestampMs: Long = System.currentTimeMillis()
 )

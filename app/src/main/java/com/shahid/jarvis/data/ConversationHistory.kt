@@ -3,8 +3,9 @@ package com.shahid.jarvis.data
 /**
  * Keeps a short rolling window of the most recent conversation turns so follow-up
  * commands like "aur usko bhi bhej do" resolve naturally.
+ * Uses Gemini roles ("user" / "model") and ensures history starts with "user".
  */
-class ConversationHistory(private val maxMessages: Int = 10) {
+class ConversationHistory(private val maxMessages: Int = 8) {
 
     private val turns = ArrayDeque<ChatTurn>()
 
@@ -20,7 +21,7 @@ class ConversationHistory(private val maxMessages: Int = 10) {
     fun addAssistant(text: String) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
-        turns.addLast(ChatTurn(role = "assistant", content = cleaned))
+        turns.addLast(ChatTurn(role = "model", content = cleaned))
         trim()
     }
 
@@ -36,7 +37,7 @@ class ConversationHistory(private val maxMessages: Int = 10) {
         while (turns.size > maxMessages) {
             turns.removeFirst()
         }
-        // Anthropic Messages API expects conversation history to start with a user turn
+        // Gemini API requires conversation history to start with a user turn
         while (turns.isNotEmpty() && turns.first().role != "user") {
             turns.removeFirst()
         }
